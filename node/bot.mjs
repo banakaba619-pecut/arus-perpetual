@@ -44,8 +44,41 @@ const hl = (body) => fetchJson('https://api.hyperliquid.xyz/info', {
   body: JSON.stringify(body),
 });
 
+/** OKX fallback: Hyperliquid API unreachable from this VM (timeout).
+ *  Same shape: 1h closes, hourly funding (8h rate / 8), mark, day volume. */
+async function fetchMarketOkx(nowMs) {
+  const market = {};
+  await Promise.all(COINS.map(async (coin) => {
+    const inst = `${coin}-USDT-SWAP`;
+    const [cand, fund, tick] = await Promise.all([
+      fetchJson(`https://www.okx.com/api/v5/market/candles?instId=${inst}&bar=1H&limit=300`),
+      fetchJson(`https://www.okx.com/api/v5/public/funding-rate?instId=${inst}`).catch(() => null),
+      fetchJson(`https://www.okx.com/api/v5/market/ticker?instId=${inst}`).catch(() => null),
+    ]);
+    const rows = (cand.data ?? []).map((r) => ({ t: Number(r[0]), c: Number(r[4]) }));
+    const clean = cleanCandles(rows, nowMs);
+    const last = Number(tick?.data?.[0]?.last ?? clean.closes[clean.closes.length - 1] ?? 0);
+    market[coin] = {
+      closes: clean.closes,
+      funding: Number(fund?.data?.[0]?.fundingRate ?? 0) / 8,
+      mark: last,
+      dayVolumeUsd: Number(tick?.data?.[0]?.volCcy24h ?? 0) * last,
+      stale: clean.stale || clean.gap,
+    };
+  }));
+  return market;
+}
+
 /** Public market data: mark, hourly funding, day volume, 10d of 1h candles. */
 async function fetchMarket(nowMs) {
+  try {
+    return await fetchMarketHl(nowMs);
+  } catch (e) {
+    console.log(`hyperliquid unavailable (${e.message}); falling back to OKX`);
+    return fetchMarketOkx(nowMs);
+  }
+}
+async function fetchMarketHl(nowMs) {
   const [meta, ctxs] = await hl({ type: 'metaAndAssetCtxs' });
   const ctxByCoin = new Map(meta.universe.map((u, i) => [u.name, ctxs[i]]));
   const market = {};
@@ -169,7 +202,13 @@ async function main() {
     if (!(mark > 0)) { console.warn(`skip ${symbol}: no mark`); continue; }
 
     const cappedDelta = delta; // opening cap already applied in guardedDelta; closes bypass it
-    const qty = Math.abs(cappedDelta) / mark;
+    // Venue qty increments (verified live 27 Dec 2026); round down to step,
+    // closes send the exact held qty so no residue remains.
+    const INC = { BTC: 0.00001, ETH: 0.0001, HYPE: 0.01, NEAR: 0.1, SOL: 0.01, XRP: 1, ZEC: 0.01 };
+    const inc = INC[coin] ?? 0.0001;
+    let qty = closing ? Math.abs(heldQty) : Math.floor((Math.abs(cappedDelta) / mark) / inc) * inc;
+    qty = Number(qty.toFixed(8));
+    if (qty < inc && !closing) continue;
     if (qty * mark < 50 && !closing) continue;
     const seq = planSeq(slot, UNIVERSE.indexOf(symbol) >= 0 ? UNIVERSE.indexOf(symbol) : 15, FLATTEN);
     const order = {

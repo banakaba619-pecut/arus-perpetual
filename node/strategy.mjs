@@ -9,7 +9,9 @@
 // market-neutral to cut beta variance, harvests extreme funding, and
 // de-risks inside a UTC day once that day's split is already won or bleeding.
 
-export const COINS = ['BTC', 'ETH', 'SOL', 'XRP', 'DOGE', 'ADA', 'LINK', 'AVAX', 'LTC', 'NEAR'];
+// Venue list verified live 27 Dec 2026: only these 7 perps exist on
+// predicted.gg (DOGE/ADA/LINK/AVAX/LTC are unknown_symbol there).
+export const COINS = ['BTC', 'ETH', 'SOL', 'XRP', 'NEAR', 'HYPE', 'ZEC'];
 export const symbolOf = (coin) => `${coin}-PERP.HYPERLIQUID`;
 export const UNIVERSE = COINS.map(symbolOf);
 
