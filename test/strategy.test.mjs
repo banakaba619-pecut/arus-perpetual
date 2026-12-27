@@ -1,7 +1,7 @@
 import assert from 'node:assert';
 import {
   coinSignal, targetWeights, riskScale, mppmGamma10,
-  slotIndex, planSeq, clientOrderId, COINS,
+  slotIndex, planSeq, clientOrderId, COINS, racePhase, signedHeldValue, guardedDelta, cleanCandles, RACE_START_MS, RACE_END_MS,
 } from '../node/strategy.mjs';
 import { bindNonce } from '../node/bind.mjs';
 
@@ -45,4 +45,27 @@ assert.equal(clientOrderId('abcd1234', planSeq(slotIndex(t), 0)),
   clientOrderId('abcd1234', planSeq(slotIndex(t + 60_000), 0)));
 assert.notEqual(planSeq(slotIndex(t), 0), planSeq(slotIndex(t) + 1, 0));
 assert.match(bindNonce('predicted-perps-week-01', 'acct', 'agt_x'), /^mf1:[a-z2-7]{40}$/);
+
+// Regression: pre-race / ended guard.
+assert.equal(racePhase(RACE_START_MS - 1), 'pre-race');
+assert.equal(racePhase(RACE_START_MS), 'live');
+assert.equal(racePhase(RACE_END_MS), 'ended');
+// Regression: unsigned market_value on a short must stay negative.
+assert.equal(signedHeldValue(-2, 100, 200), -200);
+assert.equal(signedHeldValue(2, 100, -200), 200);
+assert.equal(signedHeldValue(-2, 100, undefined), -200);
+// Regression: flatten bypasses the 12% opening cap and reaches flat.
+assert.equal(guardedDelta({ equity: 100000, heldValue: 30000, targetValue: 0, flatten: true }).delta, -30000);
+assert.equal(guardedDelta({ equity: 100000, heldValue: 0, targetValue: 30000 }).delta, 12000);
+// Regression: stale/thin flip with equal |value| is blocked (reduce-only).
+assert.equal(guardedDelta({ equity: 100000, heldValue: 5000, targetValue: -5000, staleOrThin: true }).delta, 0);
+assert.equal(guardedDelta({ equity: 100000, heldValue: 5000, targetValue: 0, staleOrThin: true }).delta, -5000);
+// Smooth throttle: no cliff at +0.4% boundary.
+assert.ok(Math.abs(riskScale({ dayPnlFrac: 0.0039 }).scale - riskScale({ dayPnlFrac: 0.0041 }).scale) < 0.05);
+// Candle cleaning: forming candle dropped, gap flagged stale.
+const nowMs = Date.parse('2026-12-28T12:30:00Z');
+const mk = (h) => ({ t: Date.parse('2026-12-28T00:00:00Z') + h * 3600000, c: 100 + h });
+const clean = cleanCandles([mk(9), mk(10), mk(12)], nowMs);
+assert.deepEqual(clean.closes, [109, 110]); // 12:00 candle still forming at 12:30
+assert.equal(cleanCandles([mk(0), mk(5), mk(10), mk(11)], nowMs).gap, true);
 console.log('strategy tests passed');

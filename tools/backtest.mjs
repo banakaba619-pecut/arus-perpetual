@@ -29,7 +29,15 @@ for (const coin of COINS) {
   series[coin] = candles.map((c) => ({ t: Number(c.t), c: Number(c.c) }))
     .filter((x) => x.c > 0).sort((a, b) => a.t - b.t);
 }
-const n = Math.min(...COINS.map((c) => series[c].length));
+// Align on the intersection of timestamps: per-coin index alignment breaks
+// when a coin misses an hour (gap), silently mixing different times.
+const common = series.BTC.map((x) => x.t).filter((t) =>
+  COINS.every((c) => series[c].some((x) => x.t === t)));
+for (const coin of COINS) {
+  const byT = new Map(series[coin].map((x) => [x.t, x.c]));
+  series[coin] = common.map((t) => ({ t, c: byT.get(t) }));
+}
+const n = common.length;
 const startIdx = 240; // need 10d of history for the 168h trend
 let equity = 100_000, peak = equity, weights = {};
 const dayEquity = new Map();
@@ -37,7 +45,7 @@ let trades = 0, turnover = 0;
 for (let i = startIdx; i < n; i += 4) {
   const market = {};
   for (const coin of COINS) {
-    market[coin] = { closes: series[coin].slice(i - 240, i + 1).map((x) => x.c), funding: 0 };
+    market[coin] = { closes: series[coin].slice(i - 240, i).map((x) => x.c), funding: 0 }; // closes strictly before decision time: no lookahead
   }
   const t = series.BTC[i].t;
   const dayKey = new Date(t).toISOString().slice(0, 10);

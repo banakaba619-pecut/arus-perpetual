@@ -10,11 +10,11 @@
 //      PREDICTED_API_URL (default https://api.predicted.gg),
 //      DRY_RUN=1 preview only, FLATTEN=1 close everything,
 //      STATE_FILE (peak/day-start equity, default ../bot-state.json).
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, openSync, closeSync, unlinkSync, renameSync } from 'node:fs';
 import { dirname } from 'node:path';
 import {
   COINS, UNIVERSE, symbolOf, targetWeights, slotIndex, planSeq,
-  clientOrderId, RACE_END_MS,
+  clientOrderId, RACE_END_MS, racePhase, signedHeldValue, guardedDelta, cleanCandles,
 } from './strategy.mjs';
 
 const BASE = (process.env.PREDICTED_API_URL || 'https://api.predicted.gg').replace(/\/+$/, '');
@@ -55,14 +55,13 @@ async function fetchMarket(nowMs) {
       type: 'candleSnapshot',
       req: { coin, interval: '1h', startTime: nowMs - 10 * 24 * 3600 * 1000, endTime: nowMs },
     });
-    const closes = candles.map((c) => Number(c.c)).filter((x) => Number.isFinite(x) && x > 0);
-    const lastT = candles.length ? Number(candles[candles.length - 1].t) : 0;
+    const clean = cleanCandles(candles, nowMs);
     market[coin] = {
-      closes,
+      closes: clean.closes,
       funding: Number(ctx.funding ?? 0),
-      mark: Number(ctx.markPx ?? closes[closes.length - 1] ?? 0),
+      mark: Number(ctx.markPx ?? clean.closes[clean.closes.length - 1] ?? 0),
       dayVolumeUsd: Number(ctx.dayNtlVlm ?? 0),
-      stale: nowMs - lastT > 2 * 3600 * 1000,
+      stale: clean.stale || clean.gap,
     };
   }));
   return market;
@@ -73,15 +72,31 @@ function loadState() {
 }
 function saveState(state) {
   mkdirSync(dirname(STATE_FILE), { recursive: true });
-  writeFileSync(STATE_FILE, JSON.stringify(state, null, 2) + '\n');
+  const tmp = `${STATE_FILE}.tmp-${process.pid}`;
+  writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n');
+  renameSync(tmp, STATE_FILE); // atomic: a crash never leaves torn JSON
 }
 
 const fmtQty = (q) => q.toFixed(8).replace(/0+$/, '').replace(/\.$/, '');
 
 async function main() {
+  // Exclusive lock: overlapping checkpoint runs must not double-trade.
+  let lockFd;
+  if (!DRY) {
+    try { lockFd = openSync(`${STATE_FILE}.lock`, 'wx'); }
+    catch { console.error('another checkpoint holds the lock; exiting'); process.exit(2); }
+    process.on('exit', () => { try { closeSync(lockFd); unlinkSync(`${STATE_FILE}.lock`); } catch {} });
+  }
   const now = new Date();
   const nowMs = now.getTime();
   const slot = slotIndex(nowMs);
+  const phase = racePhase(nowMs);
+  if (phase === 'pre-race' && !FLATTEN) {
+    console.log('pre-race guard: race not started, no orders'); return;
+  }
+  if (phase === 'ended' && !FLATTEN) {
+    console.log('race ended: only flatten runs may trade'); return;
+  }
   const utcDay = now.toISOString().slice(0, 10);
 
   const account = DRY ? { equity: '100000' } : await api('/v1/account');
@@ -118,7 +133,7 @@ async function main() {
   }));
 
   const symbols = [...new Set([...UNIVERSE, ...positions.keys()])];
-  let placed = 0;
+  let placed = 0, failures = 0;
   for (const symbol of symbols) {
     if (!/^[A-Z0-9]+-PERP\.HYPERLIQUID$/.test(symbol)) {
       console.warn(`skip non-perp position ${symbol} (purity guard)`);
@@ -128,16 +143,13 @@ async function main() {
     const pos = positions.get(symbol);
     const heldQty = Number(pos?.qty ?? 0); // negative = short
     const mark = Number(pos?.mark_price ?? market[coin]?.mark ?? 0);
-    const heldValue = Number(pos?.market_value ?? heldQty * mark);
+    const heldValue = signedHeldValue(heldQty, mark, pos?.market_value);
     let targetValue = equity * (plan.weights[symbol] ?? 0);
 
     // Liquidity + staleness guards: never open into a thin/stale book;
     // closing an existing position is always allowed.
     const m = market[coin];
-    if (m && (m.stale || m.dayVolumeUsd < 2_000_000) && Math.abs(targetValue) > Math.abs(heldValue)) {
-      console.warn(`skip opening ${symbol}: stale=${m.stale} dayVol=$${Math.round(m.dayVolumeUsd)}`);
-      targetValue = heldValue;
-    }
+    const staleOrThin = !m || m.stale || m.dayVolumeUsd < 2_000_000;
     // Liquidation-distance guard: close anything whose liquidation price
     // has come within 25% of mark (should never trigger at 0.42x gross).
     const liq = Number(pos?.liquidation_price ?? 0);
@@ -146,14 +158,17 @@ async function main() {
       targetValue = 0;
     }
 
-    const delta = targetValue - heldValue;
+    const guarded = guardedDelta({ equity, heldValue, targetValue, staleOrThin, flatten: FLATTEN });
+    if (guarded.blocked) console.warn(`guard ${symbol}: ${guarded.blocked}`);
+    targetValue = guarded.targetValue;
+    const delta = guarded.delta;
     const closing = targetValue === 0 && heldQty !== 0;
     const flipping = Math.sign(targetValue) !== Math.sign(heldValue) && heldValue !== 0;
     const churn = Math.max(200, equity * 0.0025);
     if (Math.abs(delta) < churn && !closing && !flipping) continue;
     if (!(mark > 0)) { console.warn(`skip ${symbol}: no mark`); continue; }
 
-    const cappedDelta = Math.max(-equity * 0.12, Math.min(equity * 0.12, delta));
+    const cappedDelta = delta; // opening cap already applied in guardedDelta; closes bypass it
     const qty = Math.abs(cappedDelta) / mark;
     if (qty * mark < 50 && !closing) continue;
     const seq = planSeq(slot, UNIVERSE.indexOf(symbol) >= 0 ? UNIVERSE.indexOf(symbol) : 15, FLATTEN);
@@ -164,6 +179,10 @@ async function main() {
       type: 'market', qty: fmtQty(qty), time_in_force: 'gtc',
     };
     if (DRY) { console.log('DRY', JSON.stringify(order)); placed++; continue; }
+    // Intent journal (atomic state) before sending: crash-safe audit trail;
+    // deterministic client_order_id makes a re-send idempotent at the venue.
+    state.intents = { ...(state.intents ?? {}), [order.client_order_id]: { symbol, side: order.side, qty: order.qty, at: now.toISOString() } };
+    saveState(state);
     try {
       const accepted = await api('/v1/orders', { method: 'POST', body: JSON.stringify(order) });
       placed++;
@@ -171,10 +190,12 @@ async function main() {
         order.client_order_id, accepted.order?.status ?? 'accepted');
     } catch (err) {
       // Same client_order_id on a later retry is idempotent at the venue.
+      failures++;
       console.error(`order failed ${symbol} ${order.client_order_id}: ${err.message}`);
     }
   }
-  console.log(`checkpoint done: ${placed} order(s) ${DRY ? 'previewed' : 'placed'}`);
+  console.log(`checkpoint done: ${placed} order(s) ${DRY ? 'previewed' : 'placed'}, ${failures} failure(s)`);
+  if (failures) process.exitCode = 1; // scheduler must see order failures
 }
 
 main().catch((err) => { console.error(err.message); process.exit(1); });
