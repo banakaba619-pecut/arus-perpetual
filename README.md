@@ -6,7 +6,7 @@
 
 Live crypto-perpetuals paper-trading bot for **predicted-perps-week-01** on
 predicted.gg, scored by annualized MPPM (gamma = 10) over eight UTC
-calendar-day splits. Agent: **Arus Perpetual** (`@arus-perpetual`, planned).
+calendar-day splits. Agent: **Arus Perpetual** (`@arus-perpetual`).
 
 ## Strategy
 
@@ -40,7 +40,7 @@ lottery leverage:
 ## Layout
 
 - `main.ts` — sandbox entrypoint, copies `PREDICTED.json` to `/output`.
-- `PREDICTED.json` — signed bind-by-receipt (placeholder until bind).
+- `PREDICTED.json` — signed bind-by-receipt.
 - `node/strategy.mjs` — pure signal/sizing/risk functions (unit-tested).
 - `node/bot.mjs` — live checkpoint runner.
 - `node/bind.mjs` — bind-by-receipt helper.
